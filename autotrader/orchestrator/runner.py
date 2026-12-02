@@ -279,13 +279,19 @@ def install_auth() -> None:
     tmp = s.agent_home / ".local" / "share" / "opencode" / "import.json"
     tmp.write_bytes(data)
     tmp.chmod(0o640)
-    try:
-        subprocess.run(_priv_drop(s.agent_user) + [s.opencode_bin, "auth", "import", "--standalone",
-                                                   str(tmp)],
+    def auth(*args: str) -> None:
+        subprocess.run(_priv_drop(s.agent_user) + [s.opencode_bin, "auth", *args, "--standalone"],
                        env=_env(s.agent_home, s.agent_home / ".config"), cwd=s.agent_home,
                        check=True, capture_output=True, timeout=60)
+
+    try:
+        auth("import", str(tmp))
     finally:
         tmp.unlink(missing_ok=True)
+    # Import adds a renewed key next to the expired one without activating it: switch to it.
+    for cred in json.loads(data):
+        if cred.get("active") and cred.get("integrationID") and cred.get("id"):
+            auth("switch", cred["integrationID"], cred["id"])
     _installed_auth["sha"] = digest
     log.info("imported OpenCode Go credentials for the agent user")
 
