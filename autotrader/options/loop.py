@@ -122,7 +122,8 @@ def _warn_login_expiry(g: Gauntlet, now: pd.Timestamp, state: dict) -> None:
     alert("Schwab login expires soon" if left > pd.Timedelta(0) else "Schwab login expired",
           f"The real-time quote login {'expires' if left > pd.Timedelta(0) else 'expired'} "
           f"{exp.tz_convert('America/New_York'):%a %H:%M} ET. Without it no options bot can open a position. "
-          "Renew: `autotrader options schwab-login` (in the options-engine container).", priority="high")
+          "Renew from your PC: `scripts/schwab-login.sh` (runs `autotrader options schwab-login` in the "
+          "options-engine container on the server).", priority="high")
 
 
 def run_forever(g: Gauntlet, poll_sec: float = 10.0) -> None:

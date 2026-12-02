@@ -8,7 +8,7 @@ from autotrader.db.models import Bot, Fill, WeeklyResult
 from autotrader.options import competition
 from autotrader.options.pricing import nowcast
 from autotrader.options.quotes import (
-    CboeQuotes, FailoverQuotes, Quote, QuoteError, parse_schwab_chain, schwab_symbol,
+    CboeQuotes, FailoverQuotes, Quote, QuoteError, SchwabQuotes, parse_schwab_chain, schwab_symbol,
 )
 from autotrader.options.shadow import shadow_cost, shadow_prices, touch_price
 from tests.test_options import CFG, FakeOptionsBroker, _chain, _change, et, odb  # noqa: F401
@@ -90,6 +90,27 @@ def test_failover_alerts_once_and_falls_back(monkeypatch):
     assert f.chain("SPY", 45, 0.25) == "cboe-snap" and not f.live
     assert f.quotes([SYM]) == {} and f.chain("QQQ", 45, 0.25) == "cboe-snap"
     assert len(alerts) == 1 and calls == ["SPY", "QQQ"]
+
+
+def test_schwab_retries_throttling_but_not_other_errors(monkeypatch, tmp_path):
+    from autotrader.options import quotes
+
+    class Resp:
+        def __init__(self, code):
+            self.status_code, self.text = code, " slow down "
+
+        def json(self):
+            return {"ok": True}
+
+    sleeps = []
+    monkeypatch.setattr(quotes.time, "sleep", sleeps.append)
+    sq = SchwabQuotes("k", "s", tmp_path / "token.json", client=object())
+    codes = iter([429, 503, 200])
+    assert sq._get(lambda: Resp(next(codes))) == {"ok": True} and sleeps == list(quotes.RETRY_WAITS)
+    with pytest.raises(QuoteError, match="HTTP 429: slow down"):
+        sq._get(lambda: Resp(429))
+    with pytest.raises(QuoteError, match="HTTP 400"):
+        sq._get(lambda: Resp(400))
 
 
 # ----- desk -----

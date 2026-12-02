@@ -22,6 +22,8 @@ from autotrader.options.occ import OCC_RE
 
 log = logging.getLogger(__name__)
 TOKEN_DAYS = 7  # Schwab refresh tokens expire 7 days after the browser login
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+RETRY_WAITS = (2.0, 5.0)  # seconds before each retry of a throttled or failed request
 
 
 class QuoteError(RuntimeError):
@@ -143,6 +145,7 @@ class SchwabQuotes:
         self.token_path = token_path
         self.strike_count = strike_count
         self._client = client
+        self._login = self._created()  # a new browser login (new creation_timestamp) swaps the client
         self._bucket = TokenBucket(1.5, capacity=8)  # Schwab allows ~120 market data requests a minute
 
     @classmethod
@@ -156,6 +159,9 @@ class SchwabQuotes:
 
     @property
     def client(self):
+        login = self._created()
+        if login != self._login:  # `schwab-login` ran while the engine was up: drop the dead token
+            self._client, self._login = None, login
         if self._client is None:
             from schwab import auth
 
@@ -166,25 +172,34 @@ class SchwabQuotes:
                     from exc
         return self._client
 
+    def _created(self) -> float | None:
+        try:
+            return json.loads(open(self.token_path).read())["creation_timestamp"]
+        except (OSError, KeyError, ValueError):
+            return None
+
     def token_expires(self) -> pd.Timestamp | None:
         """When the refresh token dies (7 days after the last browser login)."""
-        try:
-            created = json.loads(open(self.token_path).read())["creation_timestamp"]
-        except (OSError, KeyError, ValueError):
+        created = self._created()
+        if created is None:
             return None
         return pd.Timestamp(created, unit="s", tz="UTC") + pd.Timedelta(days=TOKEN_DAYS)
 
     def _get(self, call, *args, **kwargs) -> dict:
-        self._bucket.acquire()
-        try:
-            resp = call(*args, **kwargs)
-        except QuoteError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - token refresh failures, network
-            raise QuoteError(f"Schwab: {exc}") from exc
-        if resp.status_code != 200:
-            raise QuoteError(f"Schwab HTTP {resp.status_code}: {resp.text[:200]}")
-        return resp.json()
+        for wait in (*RETRY_WAITS, None):  # Schwab throttles now and then (429) well under its stated limit
+            self._bucket.acquire()
+            try:
+                resp = call(*args, **kwargs)
+            except QuoteError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - token refresh failures, network
+                raise QuoteError(f"Schwab: {exc}") from exc
+            if resp.status_code == 200:
+                return resp.json()
+            if resp.status_code not in RETRY_STATUSES or wait is None:
+                raise QuoteError(f"Schwab HTTP {resp.status_code}: {resp.text.strip()[:200]}")
+            log.info("Schwab HTTP %s; retrying in %ss", resp.status_code, wait)
+            time.sleep(wait)
 
     def chain(self, underlying: str, max_dte: int, moneyness: float) -> ChainSnapshot:
         now = pd.Timestamp.now(tz="UTC")
@@ -262,8 +277,10 @@ class FailoverQuotes:
         if first and self._alert is not None:
             self._alert("Live option quotes are down",
                         f"{exc}. Pricing falls back to CBOE's 15-minute-delayed chain and no bot may open a "
-                        "position until live quotes return. If the Schwab token expired, run "
-                        "`autotrader options schwab-login`.")
+                        "position until live quotes return. "
+                        + ("The Schwab login expired: renew it with `scripts/schwab-login.sh`."
+                           if "invalid_grant" in str(exc) or "no Schwab token" in str(exc)
+                           else "Not a login problem; Schwab is retried every minute."))
 
     def _recovered(self) -> None:
         if self._down_since is not None:
